@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 from abc import abstractmethod
+import random
 
 import numpy as np
 import lightning as L
@@ -84,6 +85,9 @@ class base_emb_model(L.LightningModule):
         self.test_machine_ids = []
         self.test_source_labels = []
         self.test_anomaly_labels = []
+        self.normal_validation_only = False
+        self._validation_loss_sum = torch.zeros(())
+        self._validation_sample_count = 0
         self.dists_source_mean = []
         self.dists_source_std = []
         self.dists_target_mean = []
@@ -113,6 +117,28 @@ class base_emb_model(L.LightningModule):
         pass
 
     def validation_step(self, batch, batch_nb):
+        if self.normal_validation_only:
+            python_state = random.getstate()
+            numpy_state = np.random.get_state()
+            seed = int(self.trainer.datamodule.normal_validation_seed)
+            seed += int(self.current_epoch) * 100000 + int(batch_nb)
+            random.seed(seed)
+            np.random.seed(seed % (2**32 - 1))
+            with torch.random.fork_rng(
+                devices=list(range(torch.cuda.device_count()))
+                if torch.cuda.is_available()
+                else []
+            ):
+                torch.manual_seed(seed)
+                self._in_validation = True
+                loss = self.training_step(batch, batch_nb)
+                self._in_validation = False
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            self._validation_loss_sum = self._validation_loss_sum.to(loss.device)
+            self._validation_loss_sum += loss.detach() * batch[0].shape[0]
+            self._validation_sample_count += batch[0].shape[0]
+            return loss
         x, y, machine_id, source = batch
         embs = self.get_normalized_embs_(x)
         self.val_embs.append(embs.detach())
@@ -152,6 +178,17 @@ class base_emb_model(L.LightningModule):
         return scores, machine_id, source, y
 
     def on_validation_epoch_end(self):
+        if self.normal_validation_only:
+            if self._validation_sample_count:
+                self.log(
+                    "val_loss",
+                    self._validation_loss_sum / self._validation_sample_count,
+                    prog_bar=True,
+                    on_epoch=True,
+                )
+            self._validation_loss_sum = torch.zeros((), device=self.device)
+            self._validation_sample_count = 0
+            return
         # apply k-means on all training samples
         self.means, self.mean_machine_ids, self.mean_source_labels = (
             get_mean_embs(
@@ -402,12 +439,19 @@ class ContrastiveASDsystem(base_emb_model):
         # third encoder pass for every batch when validation is disabled;
         # retain the old collection path when validation is explicitly used.
         trainer = getattr(self, "_trainer", None)
-        if trainer is not None and trainer.limit_val_batches > 0:
+        if (
+            trainer is not None
+            and trainer.limit_val_batches > 0
+            and not getattr(self, "_in_validation", False)
+        ):
             embs = self.get_normalized_embs_(waveforms)
             self.train_machine_ids.append(batch[2].detach())
             self.train_embs.append(embs.detach())
             self.train_source_labels.append(batch[3].detach())
-        self.log("train_contrastive_loss", loss, on_epoch=True, prog_bar=True)
+        if not getattr(self, "_in_validation", False):
+            self.log("loss_base", loss, on_epoch=True, prog_bar=False, on_step=False)
+            self.log("loss_total", loss, on_epoch=True, prog_bar=True, on_step=False)
+            self.log("train_contrastive_loss", loss, on_epoch=True, prog_bar=True)
         return loss
 
 
@@ -610,6 +654,8 @@ class ASDsystem(base_emb_model):
         loss_unmix = torch.zeros((), device=x.device)
         loss_sim = torch.zeros((), device=x.device)
         loss_cross_sim = torch.zeros((), device=x.device)
+        loss_base = torch.zeros((), device=x.device)
+        loss_featex = torch.zeros((), device=x.device)
         # compute loss and accuracy
         if self.use_fft:
             embs_fft, embs_stft = self(x)
@@ -617,13 +663,15 @@ class ASDsystem(base_emb_model):
             embs_fft_mix, embs_stft_mix = self(x_mix)
             embs_mix = torch.cat((embs_fft_mix, embs_stft_mix), dim=1)
             logits = self.adaproj(embs_mix, y_mix)
-            loss = categorical_cross_entropy(logits, y_mix)
+            loss_base = categorical_cross_entropy(logits, y_mix)
+            loss = loss_base
             if self.feature_exchange_enabled:
                 embs_featex, y_featex = feature_exchange(
                     embs_fft_mix, embs_stft_mix, y_mix, p=0.5
                 )
                 logits_featex = self.adaproj_featex(embs_featex, y_featex)
-                loss = loss + categorical_cross_entropy(logits_featex, y_featex)
+                loss_featex = categorical_cross_entropy(logits_featex, y_featex)
+                loss = loss + loss_featex
             if self.reconstruction_enabled:
                 reconstructed = self.reconstruction(embs_orig)
                 loss_rec = reconstruction_loss(embs_orig, reconstructed)
@@ -648,17 +696,25 @@ class ASDsystem(base_emb_model):
             logits = self.adaproj(embs_mix, y_mix)
             loss = categorical_cross_entropy(logits, y_mix)
         embs_orig = F.normalize(embs_orig, p=2.0, dim=1)  # normalize
-        self.train_machine_ids.append(machine_id.detach())
-        self.train_embs.append(embs_orig.detach())
-        self.train_source_labels.append(source.detach())
-        log_values = {
-            "loss": loss,
-            "loss_reconstruction": loss_rec,
-            "loss_unmixing": loss_unmix,
-            "loss_similarity": loss_sim,
-            "loss_cross_sample_similarity": loss_cross_sim,
-        }
-        self.log_dict(log_values, prog_bar=True, on_epoch=True, on_step=False)
+        if not getattr(self, "_in_validation", False):
+            self.train_machine_ids.append(machine_id.detach())
+            self.train_embs.append(embs_orig.detach())
+            self.train_source_labels.append(source.detach())
+            log_values = {
+                "loss": loss,
+                "loss_total": loss,
+                "loss_base": loss_base,
+                "loss_feature_exchange": loss_featex,
+                "loss_reconstruction": loss_rec,
+                "loss_reconstruction_weighted": self.reconstruction_weight * loss_rec,
+                "loss_unmixing": loss_unmix,
+                "loss_unmixing_weighted": self.unmixing_weight * loss_unmix,
+                "loss_similarity": loss_sim,
+                "loss_similarity_weighted": self.similarity_weight * loss_sim,
+                "loss_cross_sample_similarity": loss_cross_sim,
+                "loss_cross_sample_similarity_weighted": self.cross_sample_similarity_weight * loss_cross_sim,
+            }
+            self.log_dict(log_values, prog_bar=True, on_epoch=True, on_step=False)
         return loss
 
     def get_normalized_embs_(self, x):

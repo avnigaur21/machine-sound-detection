@@ -17,6 +17,7 @@ import torchaudio
 from einops import rearrange
 from sklearn.preprocessing import LabelEncoder
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
+from torch.utils.data import random_split
 from tqdm import tqdm
 from transformers import AutoModel
 
@@ -656,31 +657,29 @@ def prepare_dataset(
             )
 
         # Encode labels (anomaly and source labels are already encoded).
-        machine_values = [
-            dev_train_machine_id_label,
-            eval_train_machine_id_label,
-            dev_test_machine_id_label,
-        ]
-        attribute_values = [
-            dev_train_attribute_label,
-            eval_train_attribute_label,
-            dev_test_attribute_label,
-        ]
-        if include_eval_test:
-            machine_values.append(eval_test_machine_id_label)
-            attribute_values.append(eval_test_attribute_label)
+        def encode_from_training(train_values, heldout_values):
+            encoder = LabelEncoder().fit(np.unique(np.concatenate(train_values)))
+            encoded_train = [encoder.transform(value) for value in train_values]
+            encoded_heldout = [encoder.transform(value) for value in heldout_values]
+            return encoded_train, encoded_heldout
 
-        def encode_values(values):
-            encoder = LabelEncoder().fit(np.unique(np.concatenate(values)))
-            return [encoder.transform(value) for value in values]
-
-        encoded_machine = encode_values(machine_values)
-        encoded_attribute = encode_values(attribute_values)
-        dev_train_machine_id_label, eval_train_machine_id_label, dev_test_machine_id_label = encoded_machine[:3]
-        dev_train_attribute_label, eval_train_attribute_label, dev_test_attribute_label = encoded_attribute[:3]
+        encoded_train_machine, encoded_test_machine = encode_from_training(
+            [dev_train_machine_id_label, eval_train_machine_id_label],
+            [dev_test_machine_id_label]
+            + ([eval_test_machine_id_label] if include_eval_test else []),
+        )
+        encoded_train_attribute, encoded_test_attribute = encode_from_training(
+            [dev_train_attribute_label, eval_train_attribute_label],
+            [dev_test_attribute_label]
+            + ([eval_test_attribute_label] if include_eval_test else []),
+        )
+        dev_train_machine_id_label, eval_train_machine_id_label = encoded_train_machine
+        dev_test_machine_id_label = encoded_test_machine[0]
+        dev_train_attribute_label, eval_train_attribute_label = encoded_train_attribute
+        dev_test_attribute_label = encoded_test_attribute[0]
         if include_eval_test:
-            eval_test_machine_id_label = encoded_machine[3]
-            eval_test_attribute_label = encoded_attribute[3]
+            eval_test_machine_id_label = encoded_test_machine[1]
+            eval_test_attribute_label = encoded_test_attribute[1]
 
         # store encoded labels
         np.save(
@@ -779,6 +778,8 @@ class DCASEASDDataModule(L.LightningDataModule):
         use_eval_for_train: bool = True,
         use_dev_for_pred: bool = False,
         use_eval_for_pred: bool = True,
+        normal_validation_fraction: float = 0.0,
+        normal_validation_seed: int = 42,
     ):
         super().__init__()
         self.data_dir = data_dir
@@ -788,12 +789,13 @@ class DCASEASDDataModule(L.LightningDataModule):
         self.use_eval_for_train = use_eval_for_train
         self.use_dev_for_pred = use_dev_for_pred
         self.use_eval_for_pred = use_eval_for_pred
+        self.normal_validation_fraction = normal_validation_fraction
+        self.normal_validation_seed = normal_validation_seed
+        self.normal_validation_only = normal_validation_fraction > 0
         self.num_classes = self._get_num_classes()
         machine_arrays = [
             np.load(os.path.join(self.data_dir, name + "_train_machine_id_label.npy"))
             for name in ("dev", "eval")
-        ] + [
-            np.load(os.path.join(self.data_dir, "dev_test_machine_id_label.npy"))
         ]
         self.machine_encoder = LabelEncoder().fit(np.concatenate(machine_arrays))
 
@@ -831,8 +833,17 @@ class DCASEASDDataModule(L.LightningDataModule):
                 source_tensor = torch.as_tensor(source, dtype=torch.float32)
                 labels[source_tensor == 0] = 0
                 train_sets.append(CachedNpyDataset(self.data_dir, partition + "_train", labels, machine, source))
-            self.train = ConcatDataset(train_sets) if len(train_sets) > 1 else train_sets[0]
-            self.val = self._make_test_dataset("dev_test")
+            full_train = ConcatDataset(train_sets) if len(train_sets) > 1 else train_sets[0]
+            if self.normal_validation_only:
+                n_val = max(1, int(len(full_train) * self.normal_validation_fraction))
+                n_train = len(full_train) - n_val
+                generator = torch.Generator().manual_seed(self.normal_validation_seed)
+                self.train, self.val = random_split(
+                    full_train, [n_train, n_val], generator=generator
+                )
+            else:
+                self.train = full_train
+                self.val = self._make_test_dataset("dev_test")
         if stage == "test":
             self.test = self._make_test_dataset("eval_test")
         if stage == "predict":

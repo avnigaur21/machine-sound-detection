@@ -1,0 +1,32 @@
+dataset:
+  path: ./DCASE2023_dataset/
+  edition: DCASE2023
+  eval_metrics: official
+  research_dev_only: true
+model:
+  mode: stat-contrastive
+  norm_type: ratio
+  norm_param: 1
+  source_K_means: none
+  standardize: false
+  smote: false
+  smote_num_neighbors: 4
+  n_clusters: 8
+  temperature: 0.05
+training:
+  n_ensemble: 1
+  batch_size: 256
+  num_workers: 8
+  accelerator: auto
+  precision: bf16-mixed
+  validate_during_training: true
+  normal_validation_fraction: 0.1
+  early_stopping_enabled: true
+  early_stopping_patience: 5
+  early_stopping_min_delta: 0.0001
+  seed: 42
+  results_dir: ./results/all_early_E6_stat_contrastive/
+  model_dir: ./models/all_early_E6_stat_contrastive/
+  num_epochs_stat-contrastive: 50
+  use_checkpoints: true
+  force_retrain: true

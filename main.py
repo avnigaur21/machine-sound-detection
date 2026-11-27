@@ -7,6 +7,8 @@ import csv
 from datetime import datetime
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import time
 
 import lightning as L
@@ -195,6 +197,10 @@ if __name__ == "__main__":
         use_dev_for_train=True,
         use_dev_for_pred=True,
         use_eval_for_pred=False,
+        normal_validation_fraction=float(
+            hparams.training.get("normal_validation_fraction", 0.0)
+        ),
+        normal_validation_seed=int(hparams.training.get("seed", 42)),
     )
     if (
         mode == "openL3-raw"
@@ -224,9 +230,12 @@ if __name__ == "__main__":
             workers=True,
         )
         print("Running ensemble iteration #" + str(k_ensemble + 1))
+        experiment_id = Path(
+            hparams.training.get("results_dir", "results")
+        ).name or mode
         tb_logger = L.pytorch.loggers.TensorBoardLogger(
             save_dir="logs/",
-            name=edition + "_logs" + "_k_ensemble_" + str(k_ensemble),
+            name=edition + "_" + experiment_id + "_k_ensemble_" + str(k_ensemble),
         )
 
         # setup model
@@ -318,6 +327,44 @@ if __name__ == "__main__":
                 smote_num_neighbors=smote_num_neighbors,
             )
         accelerator = hparams.training.get("accelerator", "auto")
+        early_stopping_enabled = bool(
+            hparams.training.get("early_stopping_enabled", False)
+        )
+        callbacks = []
+        best_checkpoint = None
+        if early_stopping_enabled:
+            monitor = "val_loss"
+            checkpoint_dir = (
+                Path(hparams.training.get("model_dir", "models"))
+                / "early_stopping"
+                / f"{edition}_{mode}_k{k_ensemble}"
+            )
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            best_checkpoint = L.pytorch.callbacks.ModelCheckpoint(
+                dirpath=checkpoint_dir,
+                filename="best-{epoch:03d}",
+                monitor=monitor,
+                mode="min",
+                save_top_k=1,
+                save_last=True,
+                every_n_train_epochs=1,
+            )
+            callbacks.extend(
+                [
+                    best_checkpoint,
+                    L.pytorch.callbacks.EarlyStopping(
+                        monitor=monitor,
+                        mode="min",
+                        patience=int(
+                            hparams.training.get("early_stopping_patience", 5)
+                        ),
+                        min_delta=float(
+                            hparams.training.get("early_stopping_min_delta", 1e-4)
+                        ),
+                        verbose=True,
+                    ),
+                ]
+            )
         trainer = L.Trainer(
             max_epochs=max_epochs,
             num_sanity_val_steps=0,
@@ -325,7 +372,8 @@ if __name__ == "__main__":
             accelerator=accelerator,
             devices=1,
             precision=hparams.training.get("precision", 32),
-            enable_checkpointing=False,
+            enable_checkpointing=early_stopping_enabled,
+            callbacks=callbacks,
             limit_val_batches=(
                 1.0
                 if hparams.training.get("validate_during_training", False)
@@ -333,6 +381,9 @@ if __name__ == "__main__":
             ),
             limit_train_batches=hparams.training.get("limit_train_batches", 1.0),
         )  # no sanity checks because means are not yet available
+        asd_system.normal_validation_only = bool(
+            hparams.training.get("normal_validation_fraction", 0.0) > 0
+        )
 
         # train model
         if mode in (
@@ -376,6 +427,7 @@ if __name__ == "__main__":
             model_dir.mkdir(parents=True, exist_ok=True)
             model_path = model_dir / model_name
             force_retrain = bool(hparams.training.get("force_retrain", False))
+            selected_checkpoint_path = None
             if model_path.is_file() and hparams.training["use_checkpoints"] and not force_retrain:
                 if mode == "direct-act":
                     asd_system = ASDsystem.load_from_checkpoint(
@@ -399,8 +451,29 @@ if __name__ == "__main__":
                 dcase_asd.setup("fit")
             else:
                 trainer.fit(asd_system, dcase_asd)
+                if best_checkpoint is not None and best_checkpoint.best_model_path:
+                    selected_checkpoint_path = best_checkpoint.best_model_path
+                    if mode == "direct-act":
+                        asd_system = ASDsystem.load_from_checkpoint(
+                            checkpoint_path=best_checkpoint.best_model_path
+                        )
+                    else:
+                        asd_system = ContrastiveASDsystem.load_from_checkpoint(
+                            checkpoint_path=best_checkpoint.best_model_path
+                        )
+                    asd_system.source_K = source_K
+                    asd_system.K = K
+                    asd_system.r = r
+                    asd_system.norm_type = norm_type
+                    asd_system.standardize = standardize
+                    asd_system.smote = smote
+                    asd_system.smote_num_neighbors = smote_num_neighbors
+                    dcase_asd.setup("fit")
                 if hparams.training["use_checkpoints"]:
-                    trainer.save_checkpoint(model_path)
+                    if selected_checkpoint_path is not None:
+                        shutil.copy2(selected_checkpoint_path, model_path)
+                    else:
+                        trainer.save_checkpoint(model_path)
             training_seconds.append(time.perf_counter() - training_started_at)
 
         # reload all data
@@ -556,6 +629,20 @@ if __name__ == "__main__":
     norm_label = norm_type or "none"
     result_dir = Path(hparams.training.get("results_dir", "results"))
     result_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(args.conf_path, result_dir / "config_snapshot.yaml")
+    try:
+        source_revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        source_revision = "unavailable"
+    (result_dir / "run_manifest.txt").write_text(
+        f"source_revision={source_revision}\n"
+        f"config={args.conf_path}\n"
+        f"seed={hparams.training.get('seed', 42)}\n"
+        f"mode={mode}\n",
+        encoding="utf-8",
+    )
     result_path = result_dir / (
         f"{edition}_{mode}_{norm_label}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.csv"
     )
