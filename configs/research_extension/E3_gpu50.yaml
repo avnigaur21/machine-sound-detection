@@ -1,0 +1,36 @@
+dataset:
+  path: ./DCASE2023_dataset/
+  edition: DCASE2023
+  eval_metrics: official
+  research_dev_only: true
+model:
+  mode: direct-act
+  norm_type: ratio
+  norm_param: 1
+  source_K_means: none
+  standardize: false
+  smote: false
+  smote_num_neighbors: 4
+  subspace_dim: 32
+  bias: false
+  affine: false
+  trainable_centers: false
+  feature_exchange_enabled: true
+  reconstruction_enabled: false
+  unmixing_enabled: true
+  unmixing_weight: 0.1
+  unmixing_num_tokens: 32
+  similarity_enabled: false
+training:
+  n_ensemble: 1
+  batch_size: 256
+  num_workers: 8
+  accelerator: auto
+  precision: bf16-mixed
+  validate_during_training: false
+  seed: 42
+  results_dir: ./results/research_extension_gpu50_v2_E3/
+  model_dir: ./models/research_extension_gpu50_v2_E3/
+  num_epochs_direct-act: 50
+  use_checkpoints: true
+  force_retrain: true

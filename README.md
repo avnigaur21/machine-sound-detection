@@ -3,201 +3,186 @@ Copyright (C) 2025 Mitsubishi Electric Research Laboratories (MERL)
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 -->
-# Anomaly Score Normalization for Domain Generalization
-If you use any part of this code for your work, we kindly ask you to cite the following papers:
+# MERL anomalous sound detection with Feature Exchange
 
-```
-@inproceedings{wilkinghoff2025keeping,
-   author = {Wilkinghoff, Kevin and Yang, Haici and Ebbers, Janek and Germain, Fran{\c{c}}ois G. and Wichern, Gordon and {Le Roux}, Jonathan},
-   title = {Keeping the Balance: Anomaly Score Calculation for Domain Generalization},
-   booktitle = {Proc. ICASSP},
-   year = {2025},
-   publisher = {IEEE}
-}
-```
-and
-```
-@article{wilkinghoff2025local,
-   author = {Wilkinghoff, Kevin and Yang, Haici and Ebbers, Janek and Germain, Fran{\c{c}}ois G. and Wichern, Gordon and {Le Roux}, Jonathan},
-   title = {Local Density-Based Anomaly Score Normalization for Domain Generalization},
-   journal = {IEEE/ACM Trans. Audio, Speech, Lang. Process.},
-   year = {2025}
-}
+This repository implements unsupervised anomalous sound detection using the MERL representation-learning and anomaly-score-normalization pipeline on **DCASE 2023 Task 2**. The research extension keeps MERL's FFT/STFT branches, Feature Exchange objective, reference construction, score normalization, and official metric calculation. It adds three independently switchable objectives:
+
+1. Original embedding reconstruction (E2).
+2. Attention-based feature mixing and unmixing (E3).
+3. Representation similarity learning (E4).
+
+The original GPU E2--E4 artifacts are preserved as legacy results. A corrected,
+strictly comparable E0--E4 rerun is now queued as Slurm array `17873`; it uses
+fresh `v2` output directories so no old checkpoint can be reused. The CPU
+experiment configurations and old pilot launcher were removed because they are
+not part of the active workflow.
+
+## What is implemented
+
+### MERL + Feature Exchange foundation
+
+```text
+audio -> MERL FFT/STFT features -> MERL representation network
+      -> Feature Exchange -> reference embeddings -> anomaly scores
 ```
 
-***
+`direct-act` is the MERL representation mode used by the research extension. Feature Exchange is enabled with `model.feature_exchange_enabled: true`. The original MERL anomaly-scoring path remains available, including ratio, difference, and LOF-style score normalization.
 
-## Environment Setup
+### E2: original embedding reconstruction
 
-The code has been tested using `python 3.8` on both Linux and Windows, using CUDA 11.8, and requires a single GPU.
-Necessary dependencies can be installed using the included `requirements.txt`:
+The 512-dimensional MERL embedding is passed through a constrained bottleneck and decoded back to 512 dimensions:
+
+```text
+512 -> 128 bottleneck -> 512 reconstruction
+```
+
+The loss is mean squared error between the original embedding and its reconstruction. The 128-dimensional bottleneck prevents an unconstrained full-width identity mapping. The original embedding is still retained for MERL anomaly scoring. E2 uses `reconstruction_weight: 0.1`.
+
+### E3: attention-based mixing and unmixing
+
+The 512-dimensional embedding is represented as 32 tokens of width 16. A deterministic pairing of normal training examples interleaves token positions from two sources. A lightweight multi-head cross-attention separator uses source-specific learned queries to reconstruct both original source embeddings.
+
+```text
+L_unmix = MSE(z_hat_A, z_A) + MSE(z_hat_B, z_B)
+```
+
+Each normal-training pair is tokenized into 32 tokens of width 16. For every
+sample, a fresh random permutation is drawn and each mixed token is selected
+from source A or B by a fresh Bernoulli choice. The separator receives only two
+pooled source summaries as low-rate identity context; it receives neither the
+token-origin mask nor the source reconstruction targets. Thus fixed odd/even
+positions cannot solve the task. A token MLP separator is retained as the
+non-attention diagnostic baseline. E3 uses `unmixing_weight: 0.1` and
+`unmixing_num_tokens: 32`.
+
+### E4: representation similarity
+
+The FFT and STFT representations from the same recording are projected into a
+common 128-dimensional space. This existing Barlow-Twins-style loss is the
+within-sample reference. The corrected E4 additionally compares token Gram
+matrices for a rolled pair of normal samples, restricted to same-machine pairs,
+with a small variance-floor penalty. It compares structure rather than raw
+values, preserves diversity, and does not pull unrelated machines together.
+The cross-sample term is independently configurable and uses weight `0.005`;
+the within-sample reference uses `similarity_weight: 0.01`.
+
+### Shared objective
+
+```text
+L_total = L_MERL+FeatEx
+        + lambda_rec   * L_rec
+        + lambda_unmix * L_unmix
+        + lambda_sim   * L_sim
+```
+
+Each objective is disabled unless its configuration flag is enabled. The individual losses are logged separately, and the original MERL embedding and scoring mechanism remain intact.
+
+## Dataset and evaluation protocol
+
+All active research configurations use the existing **DCASE2023 Task 2** dataset at `./DCASE2023_dataset/`.
+
+- Training/reference data: permitted normal `dev_train` and `eval_train` partitions used by the existing MERL data module.
+- Research evaluation: `dev_test`.
+- `eval_test`: intentionally excluded from fitting, model selection, and the research comparison.
+- Training-time validation: disabled, so test anomaly labels cannot influence checkpoint selection.
+- Seed: 42; ensemble size: 1.
+- Metrics: official DCASE definitions, including AUC and pAUC.
+
+After training, `main.py` predicts on `dev_test` and writes timestamped metric CSV files. It does not use `eval_test` for the research-extension runs.
+
+## Corrected GPU experiments
+
+| Experiment | Added objective | Epochs | Batch size | Precision | Config |
+|---|---|---:|---:|---|---|
+| E0 | Original MERL | 50 | 256 | bf16-mixed | `configs/research_extension/E0_gpu50.yaml` |
+| E1 | MERL + Feature Exchange | 50 | 256 | bf16-mixed | `configs/research_extension/E1_gpu50.yaml` |
+| E2 | Original reconstruction | 50 | 256 | bf16-mixed | `configs/research_extension/E2_gpu50.yaml` |
+| E3 | Attention unmixing | 50 | 256 | bf16-mixed | `configs/research_extension/E3_gpu50.yaml` |
+| E4 | Within- and cross-sample similarity | 50 | 256 | bf16-mixed | `configs/research_extension/E4_gpu50.yaml` |
+
+They are launched one at a time by `hpc/research_gpu50.sbatch`. The launcher
+requests a `2g.48gb` GPU slice, 32 CPUs, 64 GB RAM, and resumable checkpoints.
+The corrected array is job `17873`, currently pending scheduler priority. The
+previous E2 runtime of 29 seconds is not accepted as a valid training runtime:
+the checkpoint logic could reuse an existing checkpoint. The corrected configs
+set `force_retrain: true` and write separate `v2` artifacts.
+
+| GPU job | Status | Runtime | Node |
+|---|---|---:|---|
+| `17779_0` (E2) | completed, exit 0 | 00:00:29 | `cn02` |
+| `17779_1` (E3) | completed, exit 0 | 00:27:44 | `cn02` |
+| `17779_2` (E4) | completed, exit 0 | 00:27:51 | `cn02` |
+
+The following table is retained for provenance only. It is not the final
+corrected comparison because it lacks E0/E1 and used the now-corrected E3/E4
+implementations.
+
+### 50-epoch GPU results
+
+The CSV reports official DCASE harmonic metrics for source, target, and mixed domains. `hmean_all` is the combined official aggregate for that domain.
+
+| Experiment | Source AUC | Source pAUC | Source aggregate | Target AUC | Target pAUC | Target aggregate | Mixed AUC | Mixed pAUC | Mixed aggregate | Inference runtime |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| E2 reconstruction (legacy) | 0.4748 | 0.5899 | 0.5261 | 0.7897 | 0.5985 | 0.6809 | 0.5931 | 0.5730 | 0.5862 | 15.52 s |
+| E3 attention unmixing (legacy) | 0.5090 | 0.5789 | 0.5417 | 0.7977 | 0.5919 | 0.6795 | 0.6215 | 0.5699 | 0.6033 | 1655.73 s |
+| E4 similarity (legacy) | 0.5005 | 0.5985 | 0.5451 | 0.8125 | 0.6148 | 0.6999 | 0.6195 | 0.5920 | 0.6100 | 1656.22 s |
+
+These legacy values are single-seed, one-ensemble-member artifacts and must not
+be used for claims against E1. The corrected E0--E4 table will be appended only
+after the new jobs produce verified CSVs.
+
+## Measured pilot results
+
+The repository also contains the measured five-epoch comparison from the original MERL/Feature Exchange, contrastive, and statistical-contrastive pilot runs. These are separate from the completed 50-epoch E2--E4 GPU extension runs:
+
+| Method | Harmonic AUC | Harmonic pAUC | Combined score |
+|---|---:|---:|---:|
+| MERL + Feature Exchange (`direct-act`) | 71.7 | 62.8 | 68.5 |
+| Contrastive | 54.2 | 52.1 | 53.5 |
+| Statistical contrastive | 52.4 | 51.2 | 52.0 |
+
+These values are measured pilot results from a separate five-epoch comparison. They are not the 50-epoch E2/E3/E4 results above.
+
+## Running locally or on Slurm
+
+Install the dependencies in `requirements.txt`, place DCASE2023 Task 2 at the configured dataset path, and run one active configuration with:
 
 ```bash
-pip install torch==2.4.1 torchvision==0.19.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cu118  # for GPU
-pip install -r requirements.txt
+python main.py --conf-path configs/research_extension/E2_gpu50.yaml
+python main.py --conf-path configs/research_extension/E3_gpu50.yaml
+python main.py --conf-path configs/research_extension/E4_gpu50.yaml
 ```
-***
 
-## Datasets
-Currently, [DCASE2020](https://dcase.community/challenge2020/task-unsupervised-detection-of-anomalous-sounds#download), [DCASE2022](https://dcase.community/challenge2022/task-unsupervised-anomalous-sound-detection-for-machine-condition-monitoring#download), [DCASE2023](https://dcase.community/challenge2023/task-first-shot-unsupervised-anomalous-sound-detection-for-machine-condition-monitoring#download), [DCASE2024](https://dcase.community/challenge2024/task-first-shot-unsupervised-anomalous-sound-detection-for-machine-condition-monitoring#download), and [DCASE2025](https://dcase.community/challenge2025/task-first-shot-unsupervised-anomalous-sound-detection-for-machine-condition-monitoring#download) are supported.
-Each dataset should be in a folder containing the `development set`, the `additional training dataset` and the `evaluation set` with the following structure:
-```
-      dataset_path
-      |-- dev_data
-        |-- dev_machine_1
-          |-- test
-          |-- train
-        |-- dev_machine_2
-          |-- test
-          |-- train
-        |-- ...
-      |-- eval_data
-        |-- eval_machine_1
-          |-- test
-          |-- train
-        |-- eval_machine_2
-          |-- test
-          |-- train
-        |-- ...
-```
-To evaluate the performance on the evaluation set for DCASE2022, DCASE2023, DCASE2024 and DCASE2025, the ground-truth labels contained in the evaluator repositories need to be provided, i.e., [DCASE2022 evaluator](https://github.com/Kota-Dohi/dcase2022_evaluator), [DCASE2023 evaluator](https://github.com/nttcslab/dcase2023_task2_evaluator), [DCASE2024 evaluator](https://github.com/nttcslab/dcase2024_task2_evaluator), or [DCASE2025 evaluator](https://github.com/nttcslab/dcase2025_task2_evaluator). The corresponding GitHub repositories should be placed in the project folder, e.g., by using the following commands:
+For HPC, submit the active launcher from a compute-capable workflow:
 
 ```bash
-      git clone https://github.com/Kota-Dohi/dcase2022_evaluator.git
-      git clone https://github.com/nttcslab/dcase2023_task2_evaluator.git
-      git clone https://github.com/nttcslab/dcase2024_task2_evaluator.git
-      git clone https://github.com/nttcslab/dcase2025_task2_evaluator.git
- ```
-leading to a directory structure of:
-
- ```
-      project_root
-      |-- beats
-        |-- ...
-      |-- dcase2022_evaluator
-        |-- ...
-      |-- dcase2023_task2_evaluator
-        |-- ...
-      |-- dcase2024_task2_evaluator
-        |-- ...
-      |-- dcase2025_task2_evaluator
-        |-- ...
-      |-- tests
-        |-- ...
-      | main.py
-      | conf.yaml
-         .
-         .
-         .
-   ```
-
-   For the DCASE2020 dataset, the ground-truth labels `eval_data_list.csv` can be downloaded directly from [Zenodo](https://zenodo.org/records/3951620) and should be placed into the DCASE2020 dataset folder:
-```
-     DCASE2020_dataset_path
-      |-- dev_data
-        |-- ...
-      |-- eval_data
-        |-- ...
-      |-- eval_data_list.csv
-  ```
-***
-
-## Usage
-Call the main script with the following command:
-```bash
-python main.py [--conf-path CONFPATH]
+sbatch hpc/research_gpu50.sbatch
 ```
 
-The default mode is the original MERL `direct-act` implementation. Switch representation methods and score normalization without editing the YAML file:
+Do not run long training jobs on a Slurm login node. The GPU launcher uses mixed precision, larger batches, multiple data-loader workers, checkpointing, and the existing cached/preprocessed data path to reduce runtime without changing the research objectives or anomaly-scoring protocol.
+
+## Repository map
+
+- `main.py`: training, prediction, scoring, and CSV result generation.
+- `lightning_module.py`: MERL training module and objective integration.
+- `representation_methods.py`: MERL representations and Feature Exchange.
+- `research_objectives.py`: reconstruction, attention unmixing, and similarity modules.
+- `network.py`: representation and scoring networks.
+- `dataset.py`: DCASE data loading and partition handling.
+- `configs/research_extension/`: active E0--E4 GPU configurations.
+- `hpc/research_gpu50.sbatch`: active 50-epoch GPU launcher.
+- `tests/`: implementation and research-objective tests.
+- `docs/final_methodology.md`: mathematical and architectural methodology.
+- `results/`: measured CSVs and the research report.
+
+## Tests
 
 ```bash
-python main.py --mode direct-act --feature-exchange on
-python main.py --mode direct-act --feature-exchange off
-python main.py --mode contrastive
-python main.py --mode stat-contrastive
-python main.py --mode contrastive --norm-type none
-python main.py --mode contrastive --norm-type LOF --norm-param 16
+pytest -q
 ```
 
-## Comparative representation experiments
+The research tests cover objective forward passes, gradients, attention output shapes, objective switching, combined loss behavior, and data-protocol guards.
 
-The default configuration retains MERL's original `direct-act` method. In this upstream implementation, `direct-act` already enables the two-branch Feature Exchange loss. Set `model.feature_exchange_enabled: false` to run a matched ablation with the same branches and the Feature Exchange loss disabled.
+## License and attribution
 
-Two additional modes use the same MERL reference construction, score normalization, and evaluator:
-
-* `contrastive`: ResNet-18 log-Mel embeddings trained with NT-Xent.
-* `stat-contrastive`: the same encoder trained with contrastive positives defined by k-means clusters of normal-training log-Mel statistics. The scaler and clusters are fitted from the training loader only.
-
-These are paper-inspired implementations, not claims of exact reproduction. In particular, the contrastive paths use MERL's downstream score pipeline instead of the covariance/Mahalanobis scoring used by the DCASE 2023 contrastive report. See `conf.yaml` for the dataset, method, batch size, worker count, and device settings. DCASE 2023 is the initial shared benchmark setting.
-
-### Memory and data handling
-
-Preprocessing writes waveform/embedding partitions to NumPy memory-mapped cache files one sample at a time. Training and prediction read one example at a time from those caches, rather than copying all audio into RAM. The starting configuration uses batch size 8, zero DataLoader workers, and one model run. Increase these values only after a small run shows that memory and storage are sufficient. The caches still require disk space for each processed partition; no dataset is bundled or downloaded automatically.
-
-The default training run skips validation during fitting so development test anomaly labels are not used for checkpoint selection. Final development metrics are computed after training. Keep `model.standardize: false` for the primary non-transductive comparison; enabling it estimates score statistics from test embeddings.
-
-For the planned normalization sweep, reuse each trained checkpoint and run `model.norm_type` as `none`, `ratio`, `difference`, and `LOF`, with a fixed `norm_param` for the methods that require it. Do not compare methods with different source-reference settings.
-The optional argument `--conf-path` specifies the path to the `conf.yaml` file, which contains information about the dataset to be used. This file contains all parameter values for the datasets, models, training, and embeddings that can be modified by the user. In the following, we provide more details for all parameters that are not necessarily self-explanatory:
-
-- `model`: The embedding model being used. Based on the notation used in the paper, the following options are provided:
-  - `direct-act`: an embedding model based on spectral features trained from scratch with an auxiliary classification task
-  - `STFT-raw`: using the temporal mean of spectrograms without any additional training
-  - `openL3-act`: an embedding model based on pre-trained openL3 embeddings trained with an auxiliary classification task
-  - `openL3-raw`: an embedding model based on pre-trained openL3 embeddings without any additional training
-  - `BEATs-act`: an embedding model based on pre-trained BEATs embeddings trained with an auxiliary classification task
-  - `BEATs-raw`: an embedding model based on pre-trained BEATs embeddings without any additional training
-  - `EAT-raw`: an embedding model based on pre-trained EAT embeddings without any additional training
-
-  - Note: Using BEATs embeddings requires a [pre-trained BEATs model](https://onedrive.live.com/?authkey=%21ACVDQ8YOHlNK%5Frw&id=6B83B49411CA81A7%2125969&cid=6B83B49411CA81A7&parId=root&parQt=sharedby&o=OneUp) in the main folder. A list of alternative BEATs models can be found here: https://github.com/Phuriches/GenRepASD/tree/main/beats
-
-- `norm_type`: The type of local density-based score normalization to be applied. The following options are available:
-   - `None`: no normalization
-   - `ratio`: the proposed normalization based on dividing by the local density estimate
-   - `difference`: the proposed normalization based on subtracting the local density estimate
-   - `LOF`: LOF-based normalization (requires setting a value for `K` via `norm_param`)
-
-- `norm_param` is the hyperparameter used for the optional normalization of the anomaly scores and can be one of the following:
-   - `None`: No normalization is applied.
-   - `K` (int): K-NN based normalization where `K` equals the provided value is applied. Example: `16`
-   - `r` (float): GWRP-based normalization where `r` equals the provided value is applied. Example: `0.9`
-
-- `source_K_means`: Whether to apply k-means on the source domain to replace the original reference samples on the source domain. Can be either:
-   - `None`: all reference samples are used
-   - `K` (int): number of means for k-Means
-
-- `standardize` (Boolean): Whether domain-wise standardization based on the test set is applied to the scores.
-
-- `smote` (Boolean): Whether SMOTE is applied to generate additional reference samples.
-
-- `dataset_path` should be a path to a DCASE ASD dataset, e.g., `./DCASE2023_dataset/`.
-
-- `edition`: The edition of the DCASE ASD dataset to be used, i.e., `DCASE2020`, `DCASE2022`, `DCASE2023`, `DCASE2024`, or `DCASE2025`.
-
-- `eval_metrics`: The user can choose between `official` and `simple` evaluation metrics when computing the performance:
-  - `official`: use the normal test samples of a particular domain and all anomalous test samples of the source and target domain when computing a domain-specific AUC score. This is the same evaluation metric as used in the DCASE challenge.
-  - `simple`: only use the normal and anomalous test samples belonging to the same domain when computing a domain-specific AUC score.
-
-***
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for our policy on contributions.
-
-***
-
-## Copyright and License
-
-Released under `AGPL-3.0-or-later` license, as found in the [LICENSE.md](LICENSE.md) file.
-
-All files, except as noted below:
-```
-Copyright (c) 2023 Mitsubishi Electric Research Laboratories (MERL)
-
-SPDX-License-Identifier: AGPL-3.0-or-later
-```
-
-All files in `beats/`
-were taken without modification from https://github.com/microsoft/unilm/tree/master/beats (license included in [LICENSES/MIT.md](LICENSES/MIT.md)):
-
-```
-Copyright (c) 2022 Microsoft
-```
+This project retains the upstream MERL attribution and AGPL-3.0-or-later license. The `beats/` directory is distributed under its included MIT license. Please cite the MERL papers listed in the original project when using this code.

@@ -51,7 +51,9 @@ def augment_waveforms(waveforms, sample_rate=16000, time_mask=True):
     """Apply lightweight audio-preserving views for contrastive training."""
     views = []
     for waveform in waveforms:
-        view = waveform.detach().cpu().clone()
+        # Keep augmentation on the training device.  The previous CPU hop
+        # forced every waveform through a device transfer before pitch shift.
+        view = waveform.detach().clone()
         if random.random() < 0.5:
             steps = random.randint(-12, 12)
             if steps:
@@ -64,8 +66,7 @@ def augment_waveforms(waveforms, sample_rate=16000, time_mask=True):
             noise_rms = signal_rms / (10.0 ** (snr_db / 20.0))
             view = view + torch.randn_like(view) * noise_rms
         views.append(view)
-    batch = torch.stack(views).to(waveforms.device)
-    return batch
+    return torch.stack(views)
 
 
 def apply_mel_time_mask(log_mel, sample_rate=16000, hop_length=512):

@@ -35,6 +35,14 @@ from representation_methods import (
     nt_xent_loss,
     statistical_features,
 )
+from research_objectives import (
+    AttentionUnmixer,
+    BranchSimilarity,
+    CrossSampleStructuralSimilarity,
+    EmbeddingReconstruction,
+    reconstruction_loss,
+    unmixing_loss,
+)
 
 
 class base_emb_model(L.LightningModule):
@@ -390,10 +398,15 @@ class ContrastiveASDsystem(base_emb_model):
         loss = nt_xent_loss(
             z_a, z_b, temperature=self.temperature, labels=cluster_labels
         )
-        embs = self.get_normalized_embs_(waveforms)
-        self.train_machine_ids.append(batch[2].detach())
-        self.train_embs.append(embs.detach())
-        self.train_source_labels.append(batch[3].detach())
+        # Main training rebuilds reference embeddings after fit.  Avoid a
+        # third encoder pass for every batch when validation is disabled;
+        # retain the old collection path when validation is explicitly used.
+        trainer = getattr(self, "_trainer", None)
+        if trainer is not None and trainer.limit_val_batches > 0:
+            embs = self.get_normalized_embs_(waveforms)
+            self.train_machine_ids.append(batch[2].detach())
+            self.train_embs.append(embs.detach())
+            self.train_source_labels.append(batch[3].detach())
         self.log("train_contrastive_loss", loss, on_epoch=True, prog_bar=True)
         return loss
 
@@ -489,6 +502,16 @@ class ASDsystem(base_emb_model):
         standardize: bool = False,
         smote: bool = False,
         smote_num_neighbors: int = 2,
+        reconstruction_enabled: bool = False,
+        reconstruction_weight: float = 0.1,
+        reconstruction_bottleneck_dim: int = 128,
+        unmixing_enabled: bool = False,
+        unmixing_weight: float = 0.1,
+        unmixing_num_tokens: int = 32,
+        similarity_enabled: bool = False,
+        similarity_weight: float = 0.01,
+        cross_sample_similarity_enabled: bool = False,
+        cross_sample_similarity_weight: float = 0.005,
     ):
         super().__init__(
             source_K=source_K,
@@ -509,6 +532,14 @@ class ASDsystem(base_emb_model):
         self.use_fft = use_fft
         self.feature_exchange_enabled = feature_exchange_enabled
         self.temporal_normalization = temporal_normalization
+        self.reconstruction_enabled = reconstruction_enabled
+        self.reconstruction_weight = reconstruction_weight
+        self.unmixing_enabled = unmixing_enabled
+        self.unmixing_weight = unmixing_weight
+        self.similarity_enabled = similarity_enabled
+        self.similarity_weight = similarity_weight
+        self.cross_sample_similarity_enabled = cross_sample_similarity_enabled
+        self.cross_sample_similarity_weight = cross_sample_similarity_weight
         self.stft = STFT_extractor(
             affine=self.affine,
             nfft=self.nfft,
@@ -536,6 +567,22 @@ class ASDsystem(base_emb_model):
                 subspace_dim=self.subspace_dim,
                 trainable=self.trainable_centers,
             )
+            if reconstruction_enabled:
+                self.reconstruction = EmbeddingReconstruction(
+                    embedding_dim=512,
+                    bottleneck_dim=reconstruction_bottleneck_dim,
+                )
+            if unmixing_enabled:
+                self.unmixing = AttentionUnmixer(
+                    embedding_dim=512,
+                    num_tokens=unmixing_num_tokens,
+                )
+            if similarity_enabled:
+                self.similarity = BranchSimilarity(branch_dim=256)
+            if cross_sample_similarity_enabled:
+                self.cross_sample_similarity = CrossSampleStructuralSimilarity(
+                    embedding_dim=512, num_tokens=32
+                )
         else:
             self.adaproj = AdaProj(
                 emb_dim=256,
@@ -559,6 +606,10 @@ class ASDsystem(base_emb_model):
         x, y, machine_id, source = batch
         # data augmentation
         x_mix, y_mix = mixup_data(x, y, p=0.5)
+        loss_rec = torch.zeros((), device=x.device)
+        loss_unmix = torch.zeros((), device=x.device)
+        loss_sim = torch.zeros((), device=x.device)
+        loss_cross_sim = torch.zeros((), device=x.device)
         # compute loss and accuracy
         if self.use_fft:
             embs_fft, embs_stft = self(x)
@@ -573,6 +624,24 @@ class ASDsystem(base_emb_model):
                 )
                 logits_featex = self.adaproj_featex(embs_featex, y_featex)
                 loss = loss + categorical_cross_entropy(logits_featex, y_featex)
+            if self.reconstruction_enabled:
+                reconstructed = self.reconstruction(embs_orig)
+                loss_rec = reconstruction_loss(embs_orig, reconstructed)
+                loss = loss + self.reconstruction_weight * loss_rec
+            if self.unmixing_enabled:
+                pair_index = torch.roll(torch.arange(embs_orig.shape[0], device=embs_orig.device), shifts=1)
+                source_a = embs_orig
+                source_b = embs_orig[pair_index]
+                mixed_tokens, source_context = self.unmixing.mix_pair(source_a, source_b)
+                recovered = self.unmixing(mixed_tokens, source_context)
+                loss_unmix = unmixing_loss(source_a, source_b, recovered)
+                loss = loss + self.unmixing_weight * loss_unmix
+            if self.similarity_enabled:
+                loss_sim = self.similarity(embs_fft, embs_stft)
+                loss = loss + self.similarity_weight * loss_sim
+            if self.cross_sample_similarity_enabled:
+                loss_cross_sim = self.cross_sample_similarity(embs_orig, machine_id)
+                loss = loss + self.cross_sample_similarity_weight * loss_cross_sim
         else:
             embs_orig = self(x)
             embs_mix = self(x_mix)
@@ -582,7 +651,13 @@ class ASDsystem(base_emb_model):
         self.train_machine_ids.append(machine_id.detach())
         self.train_embs.append(embs_orig.detach())
         self.train_source_labels.append(source.detach())
-        log_values = {"loss": loss}
+        log_values = {
+            "loss": loss,
+            "loss_reconstruction": loss_rec,
+            "loss_unmixing": loss_unmix,
+            "loss_similarity": loss_sim,
+            "loss_cross_sample_similarity": loss_cross_sim,
+        }
         self.log_dict(log_values, prog_bar=True, on_epoch=True, on_step=False)
         return loss
 

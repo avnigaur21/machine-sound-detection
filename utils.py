@@ -267,7 +267,7 @@ def get_scores(
                     ]
                 scores[test_machine_ids == machine_id] = torch.min(
                     dists, dim=1
-                ).values
+                ).values.float()
     return scores
 
 

@@ -10,7 +10,6 @@ import librosa
 import lightning as L
 import numpy as np
 import pandas as pd
-import resampy
 import soundfile as sf
 import torch
 import torch.nn.functional as F
@@ -43,8 +42,14 @@ def prep_audio(file_path: str, new_size: int = None, new_sr: int = None):
     wav, fs = sf.read(
         file_path, dtype="float32"
     )  # converting here saves a lot of memory
-    wav = librosa.core.to_mono(wav.transpose()).transpose()
+    # DCASE machine recordings are mono. Avoid an unnecessary librosa channel
+    # conversion for 1-D arrays (some HPC NumPy/BLAS combinations can fault in
+    # that path); preserve the conversion for genuinely multi-channel audio.
+    if getattr(wav, "ndim", 1) > 1:
+        wav = librosa.core.to_mono(wav.transpose()).transpose()
     if new_sr is not None:
+        import resampy
+
         wav = resampy.resample(
             wav, sr_orig=16000, sr_new=48000, filter="kaiser_fast"
         )  # to speed-up the re-sampling
@@ -469,6 +474,7 @@ def prepare_dataset(
     edition: str,
     new_sr: int = None,
     pre_model: str = None,
+    include_eval_test: bool = True,
 ):
     """
     Prepare all wav files and generate/encode all labels by storing them as numpy arrays to disk.
@@ -478,7 +484,7 @@ def prepare_dataset(
         os.makedirs(target_dir)
 
     # collect all partitions separately to avoid any memory issues for large datasets
-    if not os.path.isfile(os.path.join(target_dir, "eval_test_wav.npy")):
+    if include_eval_test and not os.path.isfile(os.path.join(target_dir, "eval_test_wav.npy")):
         # collect data
         (
             eval_test_wav,
@@ -622,7 +628,7 @@ def prepare_dataset(
             dev_test_file_names,
         )
 
-        # re-collect labels (inside the last if-clause to only do this once!)
+        # Re-collect labels (inside the last if-clause to only do this once!).
         dev_train_machine_id_label = np.load(
             os.path.join(target_dir, "dev_train_machine_id_label.npy")
         )
@@ -641,36 +647,40 @@ def prepare_dataset(
         dev_test_attribute_label = np.load(
             os.path.join(target_dir, "dev_test_attribute_label.npy")
         )
-        eval_test_machine_id_label = np.load(
-            os.path.join(target_dir, "eval_test_machine_id_label.npy")
-        )
-        eval_test_attribute_label = np.load(
-            os.path.join(target_dir, "eval_test_attribute_label.npy")
-        )
+        if include_eval_test:
+            eval_test_machine_id_label = np.load(
+                os.path.join(target_dir, "eval_test_machine_id_label.npy")
+            )
+            eval_test_attribute_label = np.load(
+                os.path.join(target_dir, "eval_test_attribute_label.npy")
+            )
 
-        # encode labels (anomaly labels and source labels are already encoded)
-        (
+        # Encode labels (anomaly and source labels are already encoded).
+        machine_values = [
             dev_train_machine_id_label,
             eval_train_machine_id_label,
             dev_test_machine_id_label,
-            eval_test_machine_id_label,
-        ) = encode_labels(
-            dev_train_machine_id_label,
-            eval_train_machine_id_label,
-            dev_test_machine_id_label,
-            eval_test_machine_id_label,
-        )
-        (
+        ]
+        attribute_values = [
             dev_train_attribute_label,
             eval_train_attribute_label,
             dev_test_attribute_label,
-            eval_test_attribute_label,
-        ) = encode_labels(
-            dev_train_attribute_label,
-            eval_train_attribute_label,
-            dev_test_attribute_label,
-            eval_test_attribute_label,
-        )
+        ]
+        if include_eval_test:
+            machine_values.append(eval_test_machine_id_label)
+            attribute_values.append(eval_test_attribute_label)
+
+        def encode_values(values):
+            encoder = LabelEncoder().fit(np.unique(np.concatenate(values)))
+            return [encoder.transform(value) for value in values]
+
+        encoded_machine = encode_values(machine_values)
+        encoded_attribute = encode_values(attribute_values)
+        dev_train_machine_id_label, eval_train_machine_id_label, dev_test_machine_id_label = encoded_machine[:3]
+        dev_train_attribute_label, eval_train_attribute_label, dev_test_attribute_label = encoded_attribute[:3]
+        if include_eval_test:
+            eval_test_machine_id_label = encoded_machine[3]
+            eval_test_attribute_label = encoded_attribute[3]
 
         # store encoded labels
         np.save(
@@ -697,14 +707,15 @@ def prepare_dataset(
             os.path.join(target_dir, "dev_test_attribute_label.npy"),
             dev_test_attribute_label,
         )
-        np.save(
-            os.path.join(target_dir, "eval_test_machine_id_label.npy"),
-            eval_test_machine_id_label,
-        )
-        np.save(
-            os.path.join(target_dir, "eval_test_attribute_label.npy"),
-            eval_test_attribute_label,
-        )
+        if include_eval_test:
+            np.save(
+                os.path.join(target_dir, "eval_test_machine_id_label.npy"),
+                eval_test_machine_id_label,
+            )
+            np.save(
+                os.path.join(target_dir, "eval_test_attribute_label.npy"),
+                eval_test_attribute_label,
+            )
     return
 
 
@@ -778,6 +789,13 @@ class DCASEASDDataModule(L.LightningDataModule):
         self.use_dev_for_pred = use_dev_for_pred
         self.use_eval_for_pred = use_eval_for_pred
         self.num_classes = self._get_num_classes()
+        machine_arrays = [
+            np.load(os.path.join(self.data_dir, name + "_train_machine_id_label.npy"))
+            for name in ("dev", "eval")
+        ] + [
+            np.load(os.path.join(self.data_dir, "dev_test_machine_id_label.npy"))
+        ]
+        self.machine_encoder = LabelEncoder().fit(np.concatenate(machine_arrays))
 
     def _get_num_classes(self):
         dev_train_attribute_label = np.load(
@@ -807,6 +825,7 @@ class DCASEASDDataModule(L.LightningDataModule):
                     continue
                 source = np.load(os.path.join(self.data_dir, partition + "_train_source_label.npy"))
                 machine = np.load(os.path.join(self.data_dir, partition + "_train_machine_id_label.npy"))
+                machine = self.machine_encoder.transform(machine)
                 encoded = encoder.transform(train_attribute_arrays[index])
                 labels = F.one_hot(torch.as_tensor(encoded), num_classes=self.num_classes).float()
                 source_tensor = torch.as_tensor(source, dtype=torch.float32)
@@ -825,22 +844,29 @@ class DCASEASDDataModule(L.LightningDataModule):
             self.predict = ConcatDataset(partitions) if len(partitions) > 1 else partitions[0]
 
     def _make_test_dataset(self, partition):
+        machine_ids = np.load(os.path.join(self.data_dir, partition + "_machine_id_label.npy"))
+        if machine_ids.dtype.kind in "OUS":
+            machine_ids = self.machine_encoder.transform(machine_ids)
         return CachedNpyDataset(
             self.data_dir,
             partition,
             np.load(os.path.join(self.data_dir, partition + "_anomaly_label.npy")),
-            np.load(os.path.join(self.data_dir, partition + "_machine_id_label.npy")),
+            machine_ids,
             np.load(os.path.join(self.data_dir, partition + "_source_label.npy")),
         )
 
     def train_dataloader(self):
-        return DataLoader(
-            self.train,
+        kwargs = dict(
+            dataset=self.train,
             batch_size=self.batch_size,
             shuffle=True,
             num_workers=self.num_workers,
             pin_memory=torch.cuda.is_available(),
         )
+        if self.num_workers > 0:
+            kwargs["persistent_workers"] = True
+            kwargs["prefetch_factor"] = 2
+        return DataLoader(**kwargs)
 
     def val_dataloader(self):
         return DataLoader(

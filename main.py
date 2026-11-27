@@ -78,6 +78,7 @@ if __name__ == "__main__":
 
     dataset_path = hparams.dataset["path"]
     edition = hparams.dataset["edition"]
+    research_dev_only = bool(hparams.dataset.get("research_dev_only", False))
     mode = hparams.model["mode"]
     source_K = str(hparams.model["source_K_means"])
     if source_K.lower() == "none":
@@ -123,7 +124,10 @@ if __name__ == "__main__":
     if mode in ("direct-act", "contrastive", "stat-contrastive"):
         target_dir = "./" + edition + "_processed"
         prepare_dataset(
-            data_dir=dataset_path, target_dir=target_dir, edition=edition
+            data_dir=dataset_path,
+            target_dir=target_dir,
+            edition=edition,
+            include_eval_test=not research_dev_only,
         )
         input_dim = find_max_size(data_dir=dataset_path)
         if mode == "direct-act":
@@ -207,11 +211,14 @@ if __name__ == "__main__":
         n_metrics = 9
     all_scores_eval = []
     runtimes_seconds = []
-    performances_eval = np.zeros((n_ensemble, n_metrics))
+    training_seconds = []
+    inference_seconds = []
+    performances_eval = np.full((n_ensemble, n_metrics), np.nan)
     all_scores_dev = []
     performances_dev = np.zeros((n_ensemble, n_metrics))
     for k_ensemble in np.arange(n_ensemble):
         run_started_at = time.perf_counter()
+        training_started_at = time.perf_counter()
         L.seed_everything(
             int(hparams.training.get("seed", 42)) + int(k_ensemble),
             workers=True,
@@ -233,6 +240,30 @@ if __name__ == "__main__":
                 trainable_centers=hparams.model["trainable_centers"],
                 feature_exchange_enabled=hparams.model.get(
                     "feature_exchange_enabled", True
+                ),
+                reconstruction_enabled=hparams.model.get(
+                    "reconstruction_enabled", False
+                ),
+                reconstruction_weight=float(
+                    hparams.model.get("reconstruction_weight", 0.1)
+                ),
+                reconstruction_bottleneck_dim=int(
+                    hparams.model.get("reconstruction_bottleneck_dim", 128)
+                ),
+                unmixing_enabled=hparams.model.get("unmixing_enabled", False),
+                unmixing_weight=float(hparams.model.get("unmixing_weight", 0.1)),
+                unmixing_num_tokens=int(
+                    hparams.model.get("unmixing_num_tokens", 32)
+                ),
+                similarity_enabled=hparams.model.get("similarity_enabled", False),
+                similarity_weight=float(
+                    hparams.model.get("similarity_weight", 0.01)
+                ),
+                cross_sample_similarity_enabled=hparams.model.get(
+                    "cross_sample_similarity_enabled", False
+                ),
+                cross_sample_similarity_weight=float(
+                    hparams.model.get("cross_sample_similarity_weight", 0.005)
                 ),
                 source_K=source_K,
                 K=K,
@@ -293,12 +324,14 @@ if __name__ == "__main__":
             logger=tb_logger,
             accelerator=accelerator,
             devices=1,
+            precision=hparams.training.get("precision", 32),
             enable_checkpointing=False,
             limit_val_batches=(
                 1.0
                 if hparams.training.get("validate_during_training", False)
                 else 0
             ),
+            limit_train_batches=hparams.training.get("limit_train_batches", 1.0),
         )  # no sanity checks because means are not yet available
 
         # train model
@@ -325,10 +358,25 @@ if __name__ == "__main__":
                     ".ckpt",
                 ]
             )
+            if mode == "direct-act" and any(
+                hparams.model.get(name, False)
+                for name in (
+                    "reconstruction_enabled",
+                    "unmixing_enabled",
+                    "similarity_enabled",
+                )
+            ):
+                objective_tag = "#research-r{}-u{}-s{}".format(
+                    int(hparams.model.get("reconstruction_enabled", False)),
+                    int(hparams.model.get("unmixing_enabled", False)),
+                    int(hparams.model.get("similarity_enabled", False)),
+                )
+                model_name = model_name.replace("#.ckpt", objective_tag + "#.ckpt")
             model_dir = Path(hparams.training["model_dir"])
             model_dir.mkdir(parents=True, exist_ok=True)
             model_path = model_dir / model_name
-            if model_path.is_file() and hparams.training["use_checkpoints"]:
+            force_retrain = bool(hparams.training.get("force_retrain", False))
+            if model_path.is_file() and hparams.training["use_checkpoints"] and not force_retrain:
                 if mode == "direct-act":
                     asd_system = ASDsystem.load_from_checkpoint(
                         checkpoint_path=model_path
@@ -353,8 +401,10 @@ if __name__ == "__main__":
                 trainer.fit(asd_system, dcase_asd)
                 if hparams.training["use_checkpoints"]:
                     trainer.save_checkpoint(model_path)
+            training_seconds.append(time.perf_counter() - training_started_at)
 
         # reload all data
+        inference_started_at = time.perf_counter()
         asd_system.eval()  # disables randomness
         asd_system.to(trainer.strategy.root_device)
         # re-calculate means
@@ -410,6 +460,13 @@ if __name__ == "__main__":
             )
         )
 
+        # Research-extension protocol: keep eval_test completely unused.
+        if research_dev_only:
+            asd_system.on_train_epoch_end()
+            inference_seconds.append(time.perf_counter() - inference_started_at)
+            runtimes_seconds.append(time.perf_counter() - run_started_at)
+            continue
+
         # evaluate performance on evaluation data
         dcase_asd_test = DCASEASDDataModule(
             data_dir=target_dir,
@@ -449,6 +506,7 @@ if __name__ == "__main__":
             )
         )
         asd_system.on_train_epoch_end()  # delete stored training embeddings
+        inference_seconds.append(time.perf_counter() - inference_started_at)
         runtimes_seconds.append(time.perf_counter() - run_started_at)
 
     # output performance
@@ -505,13 +563,14 @@ if __name__ == "__main__":
         writer = csv.DictWriter(
             result_file,
             fieldnames=("edition", "method", "norm_type", "seed", "split", "runtime_seconds")
+            + ("training_seconds", "inference_seconds", "total_job_seconds")
             + tuple(metric_names),
         )
         writer.writeheader()
-        for split_name, performances in (
-            ("development", performances_dev),
-            ("evaluation", performances_eval),
-        ):
+        splits = [("development", performances_dev)]
+        if not research_dev_only:
+            splits.append(("evaluation", performances_eval))
+        for split_name, performances in splits:
             for run_index, values in enumerate(performances):
                 row = {
                     "edition": edition,
@@ -520,33 +579,37 @@ if __name__ == "__main__":
                     "seed": int(hparams.training.get("seed", 42)) + run_index,
                     "split": split_name,
                     "runtime_seconds": runtimes_seconds[run_index],
+                    "training_seconds": training_seconds[run_index],
+                    "inference_seconds": inference_seconds[run_index],
+                    "total_job_seconds": runtimes_seconds[run_index],
                 }
                 row.update(dict(zip(metric_names, values.tolist())))
                 writer.writerow(row)
     print(f"Per-run metrics written to {result_path}")
-    print(
-        "################################################################################"
-    )
-    print("Mean and standard deviation of results on evaluation set")
-    print(
-        "################################################################################"
-    )
-    print_mean_and_std_performance(
-        performances_eval, return_domain_specific=edition != "DCASE2020"
-    )
-    print(
-        "################################################################################"
-    )
-    print("Performance of ensemble on evaluation set")
-    print(
-        "################################################################################"
-    )
-    get_ASD_performance_from_scores(
-        torch.stack(all_scores_eval).mean(dim=0),
-        machine_ids_eval,
-        source_labels_eval,
-        anomaly_labels_eval,
-        print_results=True,
-        return_domain_specific=edition != "DCASE2020",
-        eval_metrics=hparams.dataset["eval_metrics"],
-    )
+    if not research_dev_only:
+        print(
+            "################################################################################"
+        )
+        print("Mean and standard deviation of results on evaluation set")
+        print(
+            "################################################################################"
+        )
+        print_mean_and_std_performance(
+            performances_eval, return_domain_specific=edition != "DCASE2020"
+        )
+        print(
+            "################################################################################"
+        )
+        print("Performance of ensemble on evaluation set")
+        print(
+            "################################################################################"
+        )
+        get_ASD_performance_from_scores(
+            torch.stack(all_scores_eval).mean(dim=0),
+            machine_ids_eval,
+            source_labels_eval,
+            anomaly_labels_eval,
+            print_results=True,
+            return_domain_specific=edition != "DCASE2020",
+            eval_metrics=hparams.dataset["eval_metrics"],
+        )

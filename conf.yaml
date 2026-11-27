@@ -20,6 +20,14 @@ model:
   affine: false  # use (learnable) affine transformations for batch normalizations (Boolean)
   trainable_centers: false  # use trainable centers for the AdaProj loss (Boolean)
   feature_exchange_enabled: true  # upstream direct-act baseline; false disables only its Feature Exchange loss
+  reconstruction_enabled: false  # bottleneck reconstruction of the original MERL embedding
+  reconstruction_weight: 0.1
+  reconstruction_bottleneck_dim: 128
+  unmixing_enabled: false  # attention-based token unmixing reconstruction
+  unmixing_weight: 0.1
+  unmixing_num_tokens: 32
+  similarity_enabled: false  # same-recording FFT/STFT structural similarity
+  similarity_weight: 0.01
   n_clusters: 8  # statistical-clustering pseudo-label count; fit from normal training audio only
   temperature: 0.05  # NT-Xent temperature
 
