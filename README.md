@@ -102,7 +102,7 @@ After training, `main.py` predicts on `dev_test` and writes timestamped metric C
 
 They are launched one at a time by `hpc/research_gpu50.sbatch`. The launcher
 requests a `2g.48gb` GPU slice, 32 CPUs, 64 GB RAM, and resumable checkpoints.
-The corrected array is job `17873`, currently pending scheduler priority. The
+The corrected array was job `17873` and all five tasks completed successfully. The
 previous E2 runtime of 29 seconds is not accepted as a valid training runtime:
 the checkpoint logic could reuse an existing checkpoint. The corrected configs
 set `force_retrain: true` and write separate `v2` artifacts.
@@ -127,9 +127,23 @@ The CSV reports official DCASE harmonic metrics for source, target, and mixed do
 | E3 attention unmixing (legacy) | 0.5090 | 0.5789 | 0.5417 | 0.7977 | 0.5919 | 0.6795 | 0.6215 | 0.5699 | 0.6033 | 1655.73 s |
 | E4 similarity (legacy) | 0.5005 | 0.5985 | 0.5451 | 0.8125 | 0.6148 | 0.6999 | 0.6195 | 0.5920 | 0.6100 | 1656.22 s |
 
-These legacy values are single-seed, one-ensemble-member artifacts and must not
-be used for claims against E1. The corrected E0--E4 table will be appended only
-after the new jobs produce verified CSVs.
+These legacy values are retained for provenance only. The corrected comparison
+below is the one to use for research conclusions.
+
+### Corrected E0--E4 GPU results
+
+Verified DCASE2023 `dev_test` results from Slurm array `17873`:
+
+| Experiment | Source aggregate | Target aggregate | Mixed aggregate | Training | Inference | Total job | Δ mixed vs E1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| E0 Original MERL | 0.5220 | 0.6311 | 0.5713 | 1007.32 s | 7.43 s | 1014.75 s | -0.0386 (-6.33%) |
+| E1 MERL + Feature Exchange | 0.5484 | 0.6819 | 0.6099 | 1258.69 s | 7.84 s | 1266.53 s | reference |
+| E2 Reconstruction | 0.5101 | 0.6901 | 0.5787 | 1638.30 s | 8.22 s | 1646.52 s | -0.0312 (-5.12%) |
+| E3 Attention unmixing | 0.5729 | 0.6913 | 0.6282 | 1640.44 s | 8.14 s | 1648.58 s | +0.0183 (+3.00%) |
+| E4 Similarity | 0.5849 | 0.6721 | 0.6333 | 1638.27 s | 8.06 s | 1646.33 s | +0.0234 (+3.83%) |
+
+The complete CSVs are stored in `results/research_extension_gpu50_v2_E0/`
+through `results/research_extension_gpu50_v2_E4/`.
 
 ## Measured pilot results
 
