@@ -12,10 +12,13 @@ This repository implements unsupervised anomalous sound detection using the MERL
 3. Representation similarity learning (E4).
 
 The original GPU E2--E4 artifacts are preserved as legacy results. A corrected,
-strictly comparable E0--E4 rerun is now queued as Slurm array `17873`; it uses
-fresh `v2` output directories so no old checkpoint can be reused. The CPU
-experiment configurations and old pilot launcher were removed because they are
-not part of the active workflow.
+strictly comparable 50-epoch E0--E4 rerun is also preserved under the `v2`
+directories. In addition, leakage-safe early-stopping runs were executed on
+the HPC using the seven-method launcher. E0--E4 completed and were copied into
+this repository with their CSVs, manifests, checkpoints, TensorBoard event
+files, and generated loss plots. E5 and E6 were started but were repeatedly
+preempted by Slurm before producing final evaluation CSVs; their partial logs
+are preserved and they are not reported as completed experiments.
 
 ## What is implemented
 
@@ -84,7 +87,10 @@ All active research configurations use the existing **DCASE2023 Task 2** dataset
 - Training/reference data: permitted normal `dev_train` and `eval_train` partitions used by the existing MERL data module.
 - Research evaluation: `dev_test`.
 - `eval_test`: intentionally excluded from fitting, model selection, and the research comparison.
-- Training-time validation: disabled, so test anomaly labels cannot influence checkpoint selection.
+- Training-time validation: a deterministic 10% recording-level split of normal
+  training data only. Early stopping monitors the sample-weighted epoch-level
+  validation loss with patience 5 and `min_delta=0.0001`; `dev_test` labels are
+  never used for checkpoint selection.
 - Seed: 42; ensemble size: 1.
 - Metrics: official DCASE definitions, including AUC and pAUC.
 
@@ -145,6 +151,47 @@ Verified DCASE2023 `dev_test` results from Slurm array `17873`:
 The complete CSVs are stored in `results/research_extension_gpu50_v2_E0/`
 through `results/research_extension_gpu50_v2_E4/`.
 
+## Early-stopping experiments and copied artifacts
+
+The early-stopping configurations are:
+
+| Experiment | Configuration | Status | Output directory |
+|---|---|---|---|
+| E0 | Original MERL | completed | `results/all_early_E0/` |
+| E1 | MERL + Feature Exchange | completed | `results/all_early_E1/` |
+| E2 | + original embedding reconstruction | completed | `results/all_early_E2/` |
+| E3 | + attention-based unmixing | completed | `results/all_early_E3/` |
+| E4 | + within/cross-sample similarity | completed | `results/all_early_E4/` |
+| E5 | MERL + contrastive learning | interrupted by Slurm preemption; no final CSV | `logs/` only |
+| E6 | MERL + statistical clustering/contrastive objective | interrupted by Slurm preemption; no final CSV | `logs/` only |
+
+The completed early-stopping comparison uses DCASE2023 Task 2, seed 42,
+ensemble size 1, batch size 256, bf16 mixed precision, and the same
+development evaluation protocol. Values below are measured CSV outputs, not
+estimates. The aggregate columns are the official harmonic aggregates emitted
+by the project for source, target, and mixed domains.
+
+| Experiment | Source aggregate | Target aggregate | Mixed aggregate | Training | Inference | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| E0 | 0.6151 | 0.6485 | 0.6417 | 409.75 s | 7.57 s | 417.33 s |
+| E1 | 0.6217 | 0.6967 | 0.6731 | 503.38 s | 6.75 s | 510.13 s |
+| E2 | 0.6030 | 0.6741 | 0.6473 | 765.35 s | 7.55 s | 772.90 s |
+| E3 | 0.6311 | 0.7033 | 0.6766 | 626.25 s | 13.21 s | 639.47 s |
+| E4 | 0.6250 | 0.6747 | 0.6535 | 857.95 s | 7.49 s | 865.44 s |
+
+The corresponding result CSV, configuration snapshot, and run manifest are in
+each `results/all_early_E*/` directory. Checkpoints are in
+`models/all_early_E0/` through `models/all_early_E4/`. TensorBoard event files
+are under `logs/DCASE2023_all_early_*`, and loss figures generated from those
+events are under `results/loss_plots/`. The raw Slurm stdout/stderr and partial
+E5/E6 logs are retained under `logs/`.
+
+E5 had reached epoch 5/6 before preemption, with best validation loss 0.467,
+but had not met the patience-5 stopping rule. E6 reached epoch 8 in a later
+retry, with best validation loss 4.444, before another preemption. Neither
+partial run has a final anomaly-scoring CSV, so neither is included in the
+completed-method comparison or used to claim a best AUC.
+
 ## Measured pilot results
 
 The repository also contains the measured five-epoch comparison from the original MERL/Feature Exchange, contrastive, and statistical-contrastive pilot runs. These are separate from the completed 50-epoch E2--E4 GPU extension runs:
@@ -173,6 +220,16 @@ For HPC, submit the active launcher from a compute-capable workflow:
 sbatch hpc/research_gpu50.sbatch
 ```
 
+The leakage-safe early-stopping launcher is:
+
+```bash
+sbatch hpc/research_all_early.sbatch
+```
+
+It uses a normal-only validation split and saves the best validation-loss
+checkpoint before final scoring. Do not treat an interrupted E5/E6 log as a
+completed result.
+
 Do not run long training jobs on a Slurm login node. The GPU launcher uses mixed precision, larger batches, multiple data-loader workers, checkpointing, and the existing cached/preprocessed data path to reduce runtime without changing the research objectives or anomaly-scoring protocol.
 
 ## Repository map
@@ -185,9 +242,11 @@ Do not run long training jobs on a Slurm login node. The GPU launcher uses mixed
 - `dataset.py`: DCASE data loading and partition handling.
 - `configs/research_extension/`: active E0--E4 GPU configurations.
 - `hpc/research_gpu50.sbatch`: active 50-epoch GPU launcher.
+- `hpc/research_all_early.sbatch`: seven-method early-stopping launcher.
+- `hpc/research_all_early_remaining.sbatch`: retry launcher for E3--E6.
 - `tests/`: implementation and research-objective tests.
 - `docs/final_methodology.md`: mathematical and architectural methodology.
-- `results/`: measured CSVs and the research report.
+- `results/`: measured CSVs, loss plots, and the research report.
 
 ## Tests
 

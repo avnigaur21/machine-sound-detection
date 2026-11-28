@@ -11,6 +11,10 @@ model:
   standardize: false
   smote: false
   smote_num_neighbors: 4
+  subspace_dim: 32
+  bias: false
+  affine: false
+  trainable_centers: false
   n_clusters: 8
   temperature: 0.05
 training:

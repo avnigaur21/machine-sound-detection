@@ -1,0 +1,11 @@
+K: 1
+method: stat-contrastive
+n_clusters: 8
+norm_type: ratio
+print_results: true
+r: null
+smote: false
+smote_num_neighbors: 4
+source_K: 0
+standardize: false
+temperature: 0.05

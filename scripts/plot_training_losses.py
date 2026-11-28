@@ -36,7 +36,11 @@ def main():
         axis.grid(alpha=0.25)
         axis.legend()
         figure.tight_layout()
-        output = args.output_dir / f"{event_file.parent.name}_loss.png"
+        # Include the experiment directory because every Lightning run commonly
+        # contains a ``version_0`` directory.  Using only the version name would
+        # silently overwrite plots from different experiments.
+        experiment_name = event_file.parent.parent.name
+        output = args.output_dir / f"{experiment_name}_{event_file.parent.name}_loss.png"
         figure.savefig(output, dpi=160)
         plt.close(figure)
         print(output)

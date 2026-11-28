@@ -346,8 +346,8 @@ if __name__ == "__main__":
                 monitor=monitor,
                 mode="min",
                 save_top_k=1,
-                save_last=True,
-                every_n_train_epochs=1,
+                save_last=False,
+                save_weights_only=True,
             )
             callbacks.extend(
                 [

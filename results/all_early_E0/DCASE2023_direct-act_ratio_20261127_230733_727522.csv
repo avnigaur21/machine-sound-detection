@@ -1,0 +1,2 @@
+edition,method,norm_type,seed,split,runtime_seconds,training_seconds,inference_seconds,total_job_seconds,source_hmean_auc,source_hmean_pauc,source_hmean_all,target_hmean_auc,target_hmean_pauc,target_hmean_all,mixed_hmean_auc,mixed_hmean_pauc,mixed_hmean_all
+DCASE2023,direct-act,ratio,42,development,417.3266122819914,409.75222471298184,7.574383713013958,417.3266122819914,0.616980791091919,0.6132600903511047,0.6151149272918701,0.7582863569259644,0.5664623379707336,0.6484861373901367,0.680374264717102,0.5762697458267212,0.641730785369873

@@ -1,0 +1,27 @@
+[rank: 0] Seed set to 42
+/scratch/sarthak.goel.ug24/msd-env/lib/python3.10/site-packages/lightning/fabric/plugins/environments/slurm.py:204: The `srun` command is available on your system but is not used. HINT: If your intention is to run Lightning on SLURM, prepend your python command with `srun` like so: srun python main.py --conf-path configs/research_extension/all_E ...
+Using bfloat16 Automatic Mixed Precision (AMP)
+GPU available: True (cuda), used: True
+TPU available: False, using: 0 TPU cores
+HPU available: False, using: 0 HPUs
+`Trainer(limit_train_batches=1.0)` was configured so 100% of the batches per epoch will be used..
+`Trainer(limit_val_batches=1.0)` was configured so 100% of the batches will be used..
+You are using a CUDA device ('NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 2g.48gb') that has Tensor Cores. To properly utilize them, you should set `torch.set_float32_matmul_precision('medium' | 'high')` which will trade-off precision for performance. For more details, read https://pytorch.org/docs/stable/generated/torch.set_float32_matmul_precision.html#torch.set_float32_matmul_precision
+/scratch/sarthak.goel.ug24/msd-env/lib/python3.10/site-packages/lightning/pytorch/callbacks/model_checkpoint.py:652: Checkpoint directory /home/sarthak.goel.ug24/machine-sound-detection/models/all_early_E6_stat_contrastive/early_stopping/DCASE2023_stat-contrastive_k0 exists and is not empty.
+LOCAL_RANK: 0 - CUDA_VISIBLE_DEVICES: [0]
+
+  | Name    | Type                    | Params | Mode 
+------------------------------------------------------------
+0 | encoder | ContrastiveAudioEncoder | 11.3 M | train
+------------------------------------------------------------
+11.3 M    Trainable params
+0         Non-trainable params
+11.3 M    Total params
+45.076    Total estimated model params size (MB)
+Metric val_loss improved. New best score: 4.567
+Metric val_loss improved by 0.075 >= min_delta = 0.0001. New best score: 4.493
+Metric val_loss improved by 0.030 >= min_delta = 0.0001. New best score: 4.462
+Metric val_loss improved by 0.008 >= min_delta = 0.0001. New best score: 4.455
+Metric val_loss improved by 0.010 >= min_delta = 0.0001. New best score: 4.444
+[2026-11-28T07:40:26.317] error: *** JOB 18013 ON cn04 CANCELLED AT 2026-11-28T07:40:26 DUE TO PREEMPTION ***
+[rank: 0] Received SIGTERM: 15
